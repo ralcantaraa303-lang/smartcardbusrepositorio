@@ -322,12 +322,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     mysqlApiService.getCurrentSession().then((res) => {
-      if (!mounted || !res?.ok || !res.state) return;
+      if (!mounted || !res?.ok || !res.isLoggedIn || !res.state) return;
       applyMysqlUserState(res.state);
-      if (res.isLoggedIn) {
-        setIsLoggedIn(true);
-        setCurrentScreenState(res.state.hasCompletedPassSelection ? 'home' : 'passSelection');
-      }
+      setIsLoggedIn(true);
+      setCurrentScreenState(res.state.hasCompletedPassSelection ? 'home' : 'passSelection');
     });
 
     return () => {
@@ -737,6 +735,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     deleteSecureItem(SECURE_KEYS.AUTH_TOKEN);
     deleteSecureItem('user_token');
     mysqlApiService.logoutSession();
+    setRegisteredPassword('');
+    setUser({
+      name: '',
+      cpf: '',
+      email: '',
+      phone: '',
+      biometricsEnabled: false,
+      twoFactorEnabled: false,
+      whatsappAlerts: false,
+      role: 'commuter',
+      kycStatus: 'verified',
+    });
+    setCards([]);
+    setSelectedCardId(null);
+    setTransactions([]);
+    setPaymentCards([]);
+    setFamilyMembers([]);
+    setBalanceLoanRequest(null);
+    setCreditReserveRequest(null);
+    setNotifications([]);
+    setHasCompletedPassSelection(false);
     setIsLoggedIn(false);
     setCurrentScreen('login');
   };

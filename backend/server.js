@@ -467,41 +467,30 @@ const server = http.createServer(async (req, res) => {
           parsedPayload = {};
         }
 
-        const state = await fetchUserFullState(sessionRows[0].user_id);
-        if (state && state.user && state.user.isActive !== false && state.user.status !== 'inativo') {
-          return sendJson(res, 200, {
-            ok: true,
-            isLoggedIn: Boolean(parsedPayload.isLoggedIn),
-            state,
-          });
+        if (Boolean(parsedPayload.isLoggedIn)) {
+          const state = await fetchUserFullState(sessionRows[0].user_id);
+          if (
+            state &&
+            state.user &&
+            state.user.isActive !== false &&
+            state.user.status !== 'inativo'
+          ) {
+            return sendJson(res, 200, {
+              ok: true,
+              isLoggedIn: true,
+              state,
+            });
+          }
         }
       }
 
-      // Caso não haja sessão ativa, verifica se há usuário ativo recém-cadastrado
-      const latestUser = await queryMysql(
-        "SELECT id FROM users WHERE COALESCE(is_active, 1) = 1 AND COALESCE(status, 'ativo') <> 'inativo' ORDER BY updated_at DESC LIMIT 1"
-      );
-      if (latestUser.length > 0) {
-        const state = await fetchUserFullState(latestUser[0].id);
-        return sendJson(res, 200, {
-          ok: true,
-          isLoggedIn: false,
-          state,
-        });
-      }
-
+      // Se não houver sessão autenticada ativa, nunca retorna dados de usuários do banco
       return sendJson(res, 200, { ok: true, isLoggedIn: false, state: null });
     }
 
     // 3. Logout de Sessão (POST /api/auth/logout)
     if (req.method === 'POST' && pathname === '/api/auth/logout') {
-      const sessionRows = await queryMysql(
-        'SELECT user_id FROM user_sessions WHERE session_key = ? LIMIT 1',
-        [ACTIVE_SESSION_KEY]
-      );
-      if (sessionRows.length > 0 && sessionRows[0].user_id) {
-        await setActiveUserSession(sessionRows[0].user_id, false);
-      }
+      await queryMysql('DELETE FROM user_sessions WHERE session_key = ?', [ACTIVE_SESSION_KEY]);
       return sendJson(res, 200, { ok: true });
     }
 
@@ -700,7 +689,7 @@ const server = http.createServer(async (req, res) => {
         targetUserId,
       ]);
       const savedUser = mapUserRow(createdRows[0]);
-      await setActiveUserSession(savedUser.id, false);
+      await queryMysql('DELETE FROM user_sessions WHERE session_key = ?', [ACTIVE_SESSION_KEY]);
       await syncUserMirrorTables(savedUser.id);
       const state = await fetchUserFullState(savedUser.id);
       console.log(
