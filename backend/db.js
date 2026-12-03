@@ -18,7 +18,7 @@ const MYSQL_CONFIG = {
   ssl: isRemoteHost
     ? {
         minVersion: 'TLSv1.2',
-        rejectUnauthorized: false,
+        rejectUnauthorized: process.env.MYSQL_SSL_REJECT_UNAUTHORIZED !== 'false',
       }
     : undefined,
   waitForConnections: true,

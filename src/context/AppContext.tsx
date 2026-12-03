@@ -14,7 +14,14 @@ import {
   FamilyMember,
   PendingCreditRequest,
 } from '../types';
-import { PASS_TYPE_OPTIONS } from '../utils/passTypes';
+import {
+  PASS_TYPE_OPTIONS,
+  calculateRidesCount,
+  getFareForPassType,
+  isFreePass,
+  isStudentPass,
+} from '../utils/passTypes';
+import { shouldTriggerAutoRecharge } from '../utils/autoRechargeLogic';
 import { setSecureItem, getSecureItem, deleteSecureItem, SECURE_KEYS } from '../services/secureStorage';
 import { generateSecureJwt } from '../services/cryptoService';
 import { mysqlApiService, MysqlUserFullState } from '../services/mysqlApiService';
@@ -105,7 +112,8 @@ interface AppContextData {
   loginAsync: (identifier: string, pass: string) => Promise<boolean>;
   loginWithPhone: (phone: string) => boolean;
   loginWithPhoneAsync: (phone: string) => Promise<boolean>;
-  enterDemoMode: () => void;
+  verifyCurrentPassword: (password: string) => Promise<boolean>;
+  refreshUserState: () => Promise<void>;
   completePassSelection: (passType: CardType) => void;
   addFamilyMember: (member: Omit<FamilyMember, 'id'>) => boolean;
   removeFamilyMember: (memberId: string) => void;
@@ -139,6 +147,13 @@ interface AppContextData {
 
   // Operations
   rechargeCard: (cardId: string, amount: number, paymentMethod: string) => void;
+  validateBoarding: (cardId: string) => {
+    ok: boolean;
+    error?: string;
+    fareCharged?: number;
+    newBalance?: number;
+    autoRecharged?: boolean;
+  };
   transferBalance: (
     sourceId: string,
     targetInfo: string,
@@ -302,7 +317,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setUser(state.user);
     setHasCompletedPassSelection(state.hasCompletedPassSelection);
     setCards(state.cards);
-    setSelectedCardId((prevId) => prevId || state.cards[0]?.id || null);
+    setSelectedCardId((prevId) =>
+      prevId && state.cards.some((c) => c.id === prevId) ? prevId : state.cards[0]?.id || null
+    );
     setTransactions(state.transactions);
     setPaymentCards(state.paymentCards);
     setAutoRecharge(state.autoRecharge);
@@ -310,6 +327,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setBalanceLoanRequest(state.balanceLoanRequest);
     setCreditReserveRequest(state.creditReserveRequest);
     setNotifications(state.notifications);
+  };
+
+  const refreshUserState = async () => {
+    if (!currentUserId || currentUserId === 'default_user') return;
+    const state = await mysqlApiService.getUserState(currentUserId);
+    if (state) {
+      applyMysqlUserState(state);
+    }
   };
 
   // Hidrata automaticamente o estado salvo no banco de dados MySQL ao abrir ou recarregar o app
@@ -414,15 +439,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const unlinkSocialAccount = (provider: 'google' | 'apple') => {
     const providerLabel = provider === 'google' ? 'Google' : 'Apple';
-    const updates = provider === 'google' ? { googleAccount: undefined } : { appleAccount: undefined };
     setUser((prev) => ({
       ...prev,
-      ...updates,
+      ...(provider === 'google' ? { googleAccount: undefined } : { appleAccount: undefined }),
     }));
-    mysqlApiService.updateUser(currentUserId, updates);
+    mysqlApiService.updateUser(
+      currentUserId,
+      (provider === 'google' ? { googleAccount: null } : { appleAccount: null }) as any
+    );
     showNotification(
       `Conta ${providerLabel} Desconectada`,
-      `O vínculo com sua conta ${providerLabel} foi removido do banco de dados.`,
+      `O vínculo com sua conta ${providerLabel} foi removido da sua conta.`,
       'info'
     );
   };
@@ -593,50 +620,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return loginWithPhone(identifier);
   };
 
-  const enterDemoMode = () => {
-    if (!__DEV__) return;
-
-    const demoCard = PASS_TYPE_OPTIONS.comum;
-    const card: PassCard = {
-      id: 'demo-card',
-      type: 'comum',
-      title: demoCard.title,
-      tag: demoCard.tag,
-      number: '1234',
-      balance: 42.5,
-      ridesCount: 9,
-      holder: user.name ? user.name.toUpperCase() : 'PASSAGEIRO DEMO',
-      isBlocked: false,
-      colors: demoCard.colors,
-    };
-
-    setUser((previous) => ({
-      ...previous,
-      name: previous.name || 'Passageiro Demo',
-    }));
-    setCards((currentCards) => (currentCards.length > 0 ? currentCards : [card]));
-    setSelectedCardId((currentId) => currentId || card.id);
-    setHasCompletedPassSelection(true);
-    setIsLoggedIn(true);
-    setCurrentScreen('home');
-
-    mysqlApiService
-      .enterDemoMode({
-        userId: user.id || user.cpf || 'usr_demo_smartcard',
-        name: user.name || 'Passageiro Demo',
-        card,
-      })
-      .then((res) => {
-        if (res?.ok && res.state) {
-          applyMysqlUserState(res.state);
-        }
-      });
+  const verifyCurrentPassword = async (password: string): Promise<boolean> => {
+    const clean = password.trim();
+    if (!clean) return false;
+    if (registeredPassword && clean === registeredPassword) return true;
+    const identifier = user.email || user.cpf;
+    if (!identifier) return false;
+    const res = await mysqlApiService.loginUser(identifier, clean);
+    return Boolean(res?.ok);
   };
 
   const completePassSelection = (passType: CardType) => {
     const option = PASS_TYPE_OPTIONS[passType];
     const generatedSuffix = String(Math.floor(1000 + Math.random() * 9000));
-    const isStudent = passType === 'estudante' || passType === 'universitario';
+    const isStudent = isStudentPass(passType);
     const card: PassCard = {
       id: `card-${Date.now()}-1`,
       type: passType,
@@ -644,8 +641,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       tag: option.tag,
       number: generatedSuffix,
       balance: 0,
-      ridesCount: 0,
-      holder: (user.name || 'PASSAGEIRO SMARTCARD').toUpperCase(),
+      ridesCount: isFreePass(passType) ? 999 : 0,
+      holder: (user.name || 'PASSAGEIRO').toUpperCase(),
       isBlocked: false,
       colors: option.colors,
       ...(isStudent ? { validity: 'Dez / 2026', remainingQuota: 44 } : {}),
@@ -673,6 +670,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const removeFamilyMember = (memberId: string) => {
     setFamilyMembers((currentMembers) => currentMembers.filter((m) => m.id !== memberId));
+    mysqlApiService.deleteFamilyMember(memberId);
   };
 
   const requestBalanceLoan = (amount: number) => {
@@ -752,9 +750,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setTransactions([]);
     setPaymentCards([]);
     setFamilyMembers([]);
+    setAutoRecharge({
+      enabled: false,
+      threshold: null,
+      rechargeAmount: null,
+      paymentMethod: null,
+      notificationsWhatsapp: false,
+    });
     setBalanceLoanRequest(null);
     setCreditReserveRequest(null);
     setNotifications([]);
+    setQrModalOpen(false);
+    setStatementModalOpen(false);
+    setNewCardModalOpen(false);
+    setNotificationsModalOpen(false);
     setHasCompletedPassSelection(false);
     setIsLoggedIn(false);
     setCurrentScreen('login');
@@ -805,6 +814,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setTransactions([]);
     setPaymentCards([]);
     setFamilyMembers([]);
+    setAutoRecharge({
+      enabled: false,
+      threshold: null,
+      rechargeAmount: null,
+      paymentMethod: null,
+      notificationsWhatsapp: false,
+    });
     setBalanceLoanRequest(null);
     setCreditReserveRequest(null);
     setNotifications([]);
@@ -881,6 +897,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       email,
       phone,
       birthDate,
+      role: 'commuter',
+      kycStatus: 'verified',
       biometricsEnabled: false,
       twoFactorEnabled: false,
       whatsappAlerts,
@@ -890,6 +908,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCards([]);
     setSelectedCardId(null);
     setHasCompletedPassSelection(false);
+    setPaymentCards([]);
+    setAutoRecharge({
+      enabled: false,
+      threshold: null,
+      rechargeAmount: null,
+      paymentMethod: null,
+      notificationsWhatsapp: false,
+    });
     setFamilyMembers([]);
     setBalanceLoanRequest(null);
     setCreditReserveRequest(null);
@@ -930,25 +956,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const resetPasswordAsync = async (identifier: string, newPassword: string): Promise<boolean> => {
-    const localOk = resetPassword(identifier, newPassword);
+    const cleanId = identifier.trim().toLowerCase();
+    const matchesLocal =
+      (Boolean(user.email) && cleanId === user.email.trim().toLowerCase()) ||
+      (Boolean(user.cpf) && identifier.replace(/\D/g, '') === user.cpf.replace(/\D/g, ''));
+
     const mysqlOk = await mysqlApiService.resetPassword(identifier, newPassword);
     if (mysqlOk) {
       setRegisteredPassword(newPassword);
       return true;
     }
-    return localOk;
+    if (matchesLocal) {
+      setRegisteredPassword(newPassword);
+      return true;
+    }
+    return false;
   };
 
   const rechargeCard = (cardId: string, amount: number, paymentMethod: string) => {
-    const FARE = 4.4;
+    if (!Number.isFinite(amount) || amount <= 0) return;
     setCards((prev) =>
       prev.map((c) => {
         if (c.id === cardId) {
-          const newBal = c.balance + amount;
+          const newBal = Number((c.balance + amount).toFixed(2));
           return {
             ...c,
             balance: newBal,
-            ridesCount: Math.floor(newBal / FARE),
+            ridesCount: calculateRidesCount(newBal, c.type),
           };
         }
         return c;
@@ -992,6 +1026,78 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
+  const validateBoarding = (cardId: string) => {
+    const card = cards.find((c) => c.id === cardId);
+    if (!card) {
+      return { ok: false, error: 'Passe não encontrado.' };
+    }
+    if (card.isBlocked) {
+      return {
+        ok: false,
+        error: 'Este passe está bloqueado. Desbloqueie na tela de cartões antes de embarcar.',
+      };
+    }
+
+    const fare = getFareForPassType(card.type);
+    const free = isFreePass(card.type);
+    if (!free && card.balance < fare) {
+      return {
+        ok: false,
+        error: `Saldo insuficiente (R$ ${card.balance.toFixed(2).replace('.', ',')}). Tarifa deste passe: R$ ${fare.toFixed(2).replace('.', ',')}.`,
+      };
+    }
+
+    const newBalance = free ? card.balance : Number((card.balance - fare).toFixed(2));
+    const nextQuota =
+      isStudentPass(card.type) && typeof card.remainingQuota === 'number'
+        ? Math.max(0, card.remainingQuota - 1)
+        : card.remainingQuota;
+
+    setCards((prev) =>
+      prev.map((c) =>
+        c.id === cardId
+          ? {
+              ...c,
+              balance: newBalance,
+              ridesCount: calculateRidesCount(newBalance, c.type),
+              remainingQuota: nextQuota,
+            }
+          : c
+      )
+    );
+
+    const timeNow = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    const tripTx: Transaction = {
+      id: `tx-trip-${Date.now()}`,
+      cardId,
+      type: 'trip',
+      title: `Embarque • ${card.title}`,
+      subtitle: free ? 'Catraca QR • Isenção Tarifária' : `Catraca QR • Tarifa R$ ${fare.toFixed(2).replace('.', ',')}`,
+      amount: free ? 0 : -fare,
+      date: 'Hoje',
+      time: timeNow,
+      icon: 'directions-bus',
+    };
+    setTransactions((prev) => [tripTx, ...prev]);
+
+    let autoRecharged = false;
+    if (
+      !free &&
+      autoRecharge.enabled &&
+      autoRecharge.rechargeAmount &&
+      shouldTriggerAutoRecharge(newBalance, autoRecharge.threshold, autoRecharge.enabled)
+    ) {
+      autoRecharged = true;
+      rechargeCard(
+        cardId,
+        autoRecharge.rechargeAmount,
+        `Recarga Automática (${autoRecharge.paymentMethod || 'Pix'})`
+      );
+    }
+
+    return { ok: true, fareCharged: fare, newBalance, autoRecharged };
+  };
+
   const transferBalance = (
     sourceId: string,
     targetInfo: string,
@@ -999,45 +1105,79 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     isExternal: boolean,
     options?: { paidViaMercadoPago?: boolean; paymentMethod?: string }
   ): boolean => {
+    if (!Number.isFinite(amount) || amount <= 0) return false;
     const paidViaMp = Boolean(options?.paidViaMercadoPago);
     const paymentLabel =
       options?.paymentMethod || (paidViaMp ? 'Mercado Pago Pix' : 'Saldo do Passe');
     const src = cards.find((c) => c.id === sourceId);
-    if (!paidViaMp && (!src || src.balance < amount)) return false;
 
-    const FARE = 4.4;
+    if (!paidViaMp) {
+      if (!src || src.isBlocked || src.balance < amount) return false;
+      if (!isExternal && sourceId === targetInfo) return false;
+    }
 
     setCards((prev) =>
       prev.map((c) => {
         if (!paidViaMp && c.id === sourceId) {
-          const newBal = c.balance - amount;
-          return { ...c, balance: newBal, ridesCount: Math.floor(newBal / FARE) };
+          const newBal = Number((c.balance - amount).toFixed(2));
+          return { ...c, balance: newBal, ridesCount: calculateRidesCount(newBal, c.type) };
         }
         if (!isExternal && c.id === targetInfo) {
-          const newBal = c.balance + amount;
-          return { ...c, balance: newBal, ridesCount: Math.floor(newBal / FARE) };
+          const newBal = Number((c.balance + amount).toFixed(2));
+          return { ...c, balance: newBal, ridesCount: calculateRidesCount(newBal, c.type) };
         }
         return c;
       })
     );
 
-    const newTx: Transaction = {
-      id: `tx-${Date.now()}`,
-      cardId: sourceId || targetInfo,
-      type: 'transfer_out',
-      title: isExternal ? `Transferência p/ ${targetInfo}` : 'Transferência entre passes',
-      subtitle: `${paymentLabel} • Sem taxa`,
-      amount: -amount,
-      date: 'Hoje',
-      time: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
-      icon: 'swap-horiz',
-    };
+    const timeNow = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    const newTxId = `tx-${Date.now()}`;
+    const newTransactions: Transaction[] = [];
 
-    setTransactions((prev) => [newTx, ...prev]);
+    if (!isExternal && paidViaMp) {
+      newTransactions.push({
+        id: newTxId,
+        cardId: targetInfo,
+        type: 'transfer_in',
+        title: 'Crédito via Transferência',
+        subtitle: `${paymentLabel} • Sem taxa`,
+        amount,
+        date: 'Hoje',
+        time: timeNow,
+        icon: 'call-received',
+      });
+    } else {
+      newTransactions.push({
+        id: newTxId,
+        cardId: sourceId || targetInfo,
+        type: 'transfer_out',
+        title: isExternal ? `Transferência p/ ${targetInfo}` : 'Transferência entre passes',
+        subtitle: `${paymentLabel} • Sem taxa`,
+        amount: -amount,
+        date: 'Hoje',
+        time: timeNow,
+        icon: 'swap-horiz',
+      });
+      if (!isExternal && targetInfo) {
+        newTransactions.push({
+          id: `${newTxId}-in`,
+          cardId: targetInfo,
+          type: 'transfer_in',
+          title: 'Transferência Recebida',
+          subtitle: `Recebido de ${src?.title || 'outro passe'}`,
+          amount,
+          date: 'Hoje',
+          time: timeNow,
+          icon: 'call-received',
+        });
+      }
+    }
+
+    setTransactions((prev) => [...newTransactions, ...prev]);
 
     mysqlApiService.transferBalance({
       userId: currentUserId,
-      txId: newTx.id,
+      txId: newTxId,
       sourceId,
       targetInfo,
       amount,
@@ -1088,6 +1228,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const removePaymentCard = (cardId: string) => {
     setPaymentCards((prev) => prev.filter((c) => c.id !== cardId));
+    mysqlApiService.deletePaymentCard(cardId);
   };
 
   const updateAutoRecharge = (config: Partial<AutoRechargeConfig>) => {
@@ -1106,6 +1247,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const renewStudentProof = (cardId: string, fileName: string) => {
+    const targetCard = cards.find((c) => c.id === cardId);
     setCards((prev) =>
       prev.map((c) => {
         if (c.id === cardId) {
@@ -1119,10 +1261,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })
     );
 
+    const cardLabel = targetCard?.title || 'Passe Estudantil';
     const newNotif: TransitNotification = {
       id: `notif-${Date.now()}`,
       title: 'Comprovante Aprovado',
-      message: `Comprovante ${fileName} validado com sucesso. Seu Passe Estudante foi renovado até Dez/2027.`,
+      message: `Comprovante ${fileName} validado. Seu ${cardLabel} foi renovado até Dez/2027 com cota de 50 viagens.`,
       time: 'Agora mesmo',
       type: 'transit',
       read: false,
@@ -1133,16 +1276,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const syncCorporateBalance = (cardId: string) => {
+    const targetCard = cards.find((c) => c.id === cardId);
+    const alreadySyncedToday = transactions.some(
+      (t) => t.cardId === cardId && t.title === 'Depósito Convênio Corporativo' && t.date === 'Hoje'
+    );
+    if (alreadySyncedToday) {
+      showNotification(
+        'Benefício Já Sincronizado',
+        'O crédito corporativo de hoje já foi sincronizado neste Vale-Transporte.',
+        'info'
+      );
+      return;
+    }
+
     const BONUS = 50.0;
-    const FARE = 4.4;
+    const companyLabel = targetCard?.companyName || user.companyName || 'Benefício Corporativo';
     setCards((prev) =>
       prev.map((c) => {
         if (c.id === cardId) {
-          const newBal = c.balance + BONUS;
+          const newBal = Number((c.balance + BONUS).toFixed(2));
           return {
             ...c,
             balance: newBal,
-            ridesCount: Math.floor(newBal / FARE),
+            ridesCount: calculateRidesCount(newBal, c.type),
           };
         }
         return c;
@@ -1154,7 +1310,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       cardId,
       type: 'recharge',
       title: 'Depósito Convênio Corporativo',
-      subtitle: 'Tech Solutions Inc. • Folha de Pagamento',
+      subtitle: `${companyLabel} • Folha de Pagamento`,
       amount: BONUS,
       date: 'Hoje',
       time: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
@@ -1166,7 +1322,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       userId: currentUserId,
       txId: newTx.id,
       amount: BONUS,
-      paymentMethod: 'Folha de Pagamento Corporativa',
+      paymentMethod: companyLabel,
       title: newTx.title,
       date: newTx.date,
       time: newTx.time,
@@ -1235,7 +1391,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         loginAsync,
         loginWithPhone,
         loginWithPhoneAsync,
-        enterDemoMode,
+        verifyCurrentPassword,
+        refreshUserState,
         completePassSelection,
         addFamilyMember,
         removeFamilyMember,
@@ -1251,6 +1408,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         resetPassword,
         resetPasswordAsync,
         rechargeCard,
+        validateBoarding,
         transferBalance,
         toggleCardBlock,
         addNewCard,

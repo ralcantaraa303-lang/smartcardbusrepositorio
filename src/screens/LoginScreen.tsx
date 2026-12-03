@@ -16,9 +16,10 @@ import { isValidCpf } from '../utils/isValidCpf';
 import { getSecureItem, setSecureItem, SECURE_KEYS } from '../services/secureStorage';
 import { InteractiveButton } from '../components/InteractiveButton';
 import { SmartCardLogo } from '../components/SmartCardLogo';
+import { ThemeToggleButton } from '../components/ThemeToggleButton';
 import { loginRateLimiter, sanitizeInput } from '../utils/formSecurity';
 import { createSecureSession } from '../services/sessionSecurity';
-import { mysqlApiService } from '../services/mysqlApiService';
+import { getApiAuthToken } from '../services/mysqlApiService';
 import {
   formatCpfInput,
   formatEmailInput,
@@ -28,9 +29,7 @@ import {
 
 export const LoginScreen: React.FC = () => {
   const {
-    login,
     loginAsync,
-    enterDemoMode,
     setCurrentScreen,
     isDarkMode,
     showNotification,
@@ -127,9 +126,12 @@ export const LoginScreen: React.FC = () => {
     } else {
       loginRateLimiter.resetAttempts();
       try {
-        await setSecureItem('user_token', 'jwt_super_secreto_smartcard_session');
+        const activeToken = getApiAuthToken();
         await setSecureItem(SECURE_KEYS.SAVED_CPF, loginIdentifier);
-        await createSecureSession(loginIdentifier, 'jwt_smartcard_token');
+        if (activeToken) {
+          await setSecureItem(SECURE_KEYS.AUTH_TOKEN, activeToken);
+          await createSecureSession(loginIdentifier, activeToken);
+        }
       } catch (err) {
         console.warn('[SecureStore] Failed to save session:', err);
       }
@@ -144,33 +146,33 @@ export const LoginScreen: React.FC = () => {
         setIdentifier(savedCpf);
       }
 
-      showNotification(
-        'Autenticação Biométrica',
-        savedBioKey
-          ? 'Identidade biométrica confirmada no dispositivo.'
-          : 'Reconhecimento biométrico validado. Informe sua senha caso seja o primeiro acesso.',
-        'success',
-        () => {
-          if (identifier && password) {
-            loginAsync(identifier, password);
-          } else {
-            login(loginIdentifierOrCpf(), password);
-          }
-        }
-      );
+      if (!savedBioKey) {
+        showNotification(
+          'Biometria não configurada',
+          'Faça login com CPF/E-mail e senha primeiro e ative a Biometria em Segurança & Biometria.',
+          'info'
+        );
+        return;
+      }
+
+      const targetIdentifier = identifier || savedCpf || '';
+      if (!targetIdentifier || !password) {
+        showNotification(
+          'Biometria validada no dispositivo',
+          'Confirme sua senha para liberar a sessão protegida.',
+          'info'
+        );
+        return;
+      }
+
+      await handleLogin();
     } catch {
       showNotification(
-        'Autenticação Biométrica',
-        'Reconhecimento biométrico concluído.',
-        'success',
-        () => login(identifier || '', password)
+        'Biometria indisponível',
+        'Entre utilizando seu CPF/E-mail e senha cadastrados.',
+        'error'
       );
     }
-  };
-
-  const loginIdentifierOrCpf = () => {
-    if (identifier) return identifier;
-    return '123.456.789-00';
   };
 
   return (
@@ -197,7 +199,7 @@ export const LoginScreen: React.FC = () => {
           <MaterialIcons name="arrow-back" size={18} color={themeColors.onSurface} />
           <Text style={{ fontSize: 12, fontWeight: '600', color: themeColors.onSurface }}>Início</Text>
         </TouchableOpacity>
-        <View style={{ width: 64 }} />
+        <ThemeToggleButton />
       </View>
 
       {/* Brand Header */}
@@ -375,20 +377,6 @@ export const LoginScreen: React.FC = () => {
             <Text style={styles.socialBtnText}>Apple</Text>
           </TouchableOpacity>
         </View>
-
-        {__DEV__ && (
-          <View style={styles.demoAccessContainer}>
-            <TouchableOpacity
-              style={styles.demoAccessButton}
-              activeOpacity={0.85}
-              onPress={enterDemoMode}
-            >
-              <MaterialIcons name="science" size={18} color={themeColors.primary} />
-              <Text style={styles.demoAccessText}>Acesso rápido (teste)</Text>
-            </TouchableOpacity>
-            <Text style={styles.demoAccessHint}>Disponível somente no ambiente de desenvolvimento.</Text>
-          </View>
-        )}
       </View>
 
       {/* Register Prompt */}
@@ -600,15 +588,15 @@ const createStyles = (themeColors: typeof Colors) => StyleSheet.create({
     height: 48,
     gap: 10,
     marginBottom: 12,
-    // Garante que o container não tenha bordas pretas
-    borderWidth: 0,
+    borderWidth: 1,
+    borderColor: themeColors.outlineVariant,
   },
   inputBoxError: {
-    borderWidth: 1,
-    borderColor: '#dc2626',
+    borderWidth: 1.5,
+    borderColor: themeColors.error,
   },
   cpfError: {
-    color: '#dc2626',
+    color: themeColors.error,
     fontSize: 11,
     marginTop: -7,
     marginBottom: 10,
@@ -718,33 +706,6 @@ const createStyles = (themeColors: typeof Colors) => StyleSheet.create({
   socialRow: {
     flexDirection: 'row',
     gap: 10,
-  },
-  demoAccessContainer: {
-    alignItems: 'center',
-    marginTop: 16,
-  },
-  demoAccessButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    minHeight: 44,
-    paddingHorizontal: 16,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: themeColors.primary,
-    backgroundColor: themeColors.surfaceContainerLow,
-  },
-  demoAccessText: {
-    color: themeColors.primary,
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  demoAccessHint: {
-    color: themeColors.outline,
-    fontSize: 10,
-    textAlign: 'center',
-    marginTop: 6,
   },
   socialBtn: {
     flex: 1,

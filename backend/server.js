@@ -6,54 +6,72 @@
 
 const http = require('http');
 const crypto = require('crypto');
+const { loadEnv } = require('./config/env');
+
+loadEnv();
+
 const { getMysqlPool, queryMysql, MYSQL_CONFIG } = require('./db');
+const { logger } = require('./utils/logger');
+const {
+  ValidationError,
+  RateLimitError,
+  formatErrorResponse,
+} = require('./utils/errors');
+const {
+  hashPassword,
+  hashPasswordSecure,
+  verifyPassword,
+  generateSessionToken,
+  verifySessionToken,
+  generateCsrfToken,
+} = require('./utils/crypto');
+const {
+  isOriginAllowed,
+  buildResponseHeaders,
+  sanitizePayload,
+  enforceOriginAndCsrf,
+  rateLimiter,
+} = require('./middlewares/security');
+const { optionalAuthenticate, enforceSelfOrPrivileged } = require('./middlewares/auth');
+const {
+  validateRegisterPayload,
+  validateLoginPayload,
+  validateResetPasswordPayload,
+  validateRechargePayload,
+  validateTransferPayload,
+  validateCreditRequestPayload,
+} = require('./middlewares/validator');
+const {
+  handleGetCurrentAuthUser,
+  handleAdminListUsers,
+  handleAdminMetrics,
+  handleAdminUpdateUserRole,
+} = require('./controllers/adminController');
+const { handleAssistantChat } = require('./controllers/aiAssistantController');
+const { handleDocsRoute } = require('./routes/docsRoutes');
 
 const PORT = Number(process.env.PORT || process.env.API_PORT || 3001);
 const FARE = 4.4;
 const ACTIVE_SESSION_KEY = 'smartcard_active_user_session';
-const JWT_SECRET = process.env.JWT_SECRET || 'smartcard_bus_bank_grade_hmac_secret_2026';
 
-function hashPassword(password) {
-  return crypto.createHash('sha256').update(`${password}:smartcard_bus_salt`).digest('hex');
-}
-
-function generateSessionToken(userId, email = '') {
-  const payload = Buffer.from(
-    JSON.stringify({
-      sub: userId,
-      email,
-      iat: Math.floor(Date.now() / 1000),
-      exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7,
-    })
-  ).toString('base64url');
-  const signature = crypto.createHmac('sha256', JWT_SECRET).update(payload).digest('base64url');
-  return `scbus.${payload}.${signature}`;
-}
-
-function verifySessionToken(token) {
-  if (!token || typeof token !== 'string' || !token.startsWith('scbus.')) return null;
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
-  const expectedSig = crypto.createHmac('sha256', JWT_SECRET).update(parts[1]).digest('base64url');
-  if (parts[2] !== expectedSig) return null;
-  try {
-    const decoded = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-    if (decoded.exp && decoded.exp < Math.floor(Date.now() / 1000)) return null;
-    return decoded;
-  } catch {
-    return null;
-  }
-}
-
-function sendJson(res, statusCode, payload) {
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers':
-      'Content-Type, Authorization, X-Security-Protocol, X-Request-Timestamp, X-Request-Signature',
-  });
-  res.end(JSON.stringify(payload));
+function createResponseSender(req, requestId, startTime, pathname) {
+  return function sendJson(res, statusCode, payload, extraHeaders = {}) {
+    const headers = buildResponseHeaders(req, requestId, {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...extraHeaders,
+    });
+    res.writeHead(statusCode, headers);
+    res.end(JSON.stringify(payload));
+    logger.info({
+      requestId,
+      method: req.method,
+      path: pathname,
+      statusCode,
+      durationMs: Date.now() - startTime,
+      userId: req.auth?.userId || null,
+      role: req.auth?.role || null,
+    });
+  };
 }
 
 function parseJsonBody(req) {
@@ -62,15 +80,16 @@ function parseJsonBody(req) {
     req.on('data', (chunk) => {
       raw += chunk;
       if (raw.length > 5 * 1024 * 1024) {
-        reject(new Error('Payload muito grande'));
+        reject(new ValidationError('Payload excede o limite máximo permitido de 5MB.'));
       }
     });
     req.on('end', () => {
       if (!raw) return resolve({});
       try {
-        resolve(JSON.parse(raw));
-      } catch (err) {
-        reject(err);
+        const parsed = JSON.parse(raw);
+        resolve(sanitizePayload(parsed));
+      } catch {
+        reject(new ValidationError('Corpo da requisição JSON malformado.'));
       }
     });
     req.on('error', reject);
@@ -151,8 +170,8 @@ async function resolveOrCreateUserId(identifier, fallback = {}) {
     fallback.phone || `(11) 9${stamp.slice(-8, -4)}-${stamp.slice(-4)}`;
   const fallbackBirthDate = fallback.birthDate || null;
   const fallbackPassHash = fallback.password
-    ? hashPassword(fallback.password)
-    : hashPassword('demo123');
+    ? hashPasswordSecure(fallback.password)
+    : hashPasswordSecure(process.env.DEMO_USER_PASSWORD || crypto.randomBytes(16).toString('hex'));
 
   await queryMysql(
     `INSERT INTO users (id, name, cpf, email, phone, birth_date, password_hash, whatsapp_alerts, has_completed_pass_selection)
@@ -433,14 +452,81 @@ async function fetchUserFullState(userId) {
 }
 
 const server = http.createServer(async (req, res) => {
-  if (req.method === 'OPTIONS') {
-    return sendJson(res, 200, { ok: true });
-  }
+  const requestId = crypto.randomUUID();
+  const startTime = Date.now();
+  req.requestId = requestId;
 
   const parsedUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
   const pathname = parsedUrl.pathname;
+  const sendJson = createResponseSender(req, requestId, startTime, pathname);
+
+  if (req.method === 'OPTIONS') {
+    const origin = req.headers?.origin;
+    if (origin && !isOriginAllowed(origin)) {
+      return sendJson(res, 403, {
+        ok: false,
+        error: `Origem não autorizada pela política de CORS: ${origin}`,
+        code: 'CORS_ORIGIN_DENIED',
+        requestId,
+      });
+    }
+    return sendJson(res, 200, { ok: true });
+  }
 
   try {
+    // 0. Documentação Interativa Swagger UI e Especificação OpenAPI 3.0
+    if (handleDocsRoute(req, res, pathname, requestId)) {
+      return;
+    }
+
+    // 0b. Proteções OWASP Globais (CORS estrito, Anti-CSRF, Rate Limit por IP e JWT)
+    enforceOriginAndCsrf(req, pathname);
+    const isAuthSensitive =
+      pathname === '/api/auth/login' ||
+      pathname === '/api/auth/register' ||
+      pathname === '/api/auth/reset-password';
+    rateLimiter.check(req, isAuthSensitive ? 'auth' : 'api');
+    optionalAuthenticate(req);
+
+    // 0c. Emissão de Token Anti-CSRF (GET /api/auth/csrf-token)
+    if (req.method === 'GET' && pathname === '/api/auth/csrf-token') {
+      return sendJson(res, 200, {
+        ok: true,
+        csrfToken: generateCsrfToken(),
+        expiresInSeconds: 7200,
+      });
+    }
+
+    // 0d. Perfil Autenticado e Permissões RBAC (GET /api/auth/me)
+    if (req.method === 'GET' && pathname === '/api/auth/me') {
+      return await handleGetCurrentAuthUser(req, res, sendJson);
+    }
+
+    // 0e. Rotas Administrativas Protegidas por RBAC (Admin / Operator)
+    if (req.method === 'GET' && pathname === '/api/admin/users') {
+      return await handleAdminListUsers(req, res, sendJson, parsedUrl);
+    }
+    if (req.method === 'GET' && pathname === '/api/admin/metrics') {
+      return await handleAdminMetrics(req, res, sendJson);
+    }
+    const adminRoleMatch = /^\/api\/admin\/users\/([^/]+)\/role$/.exec(pathname);
+    if (req.method === 'PATCH' && adminRoleMatch) {
+      const body = await parseJsonBody(req);
+      return await handleAdminUpdateUserRole(
+        req,
+        res,
+        sendJson,
+        decodeURIComponent(adminRoleMatch[1]),
+        body
+      );
+    }
+
+    // 0f. Assistente Virtual com IA Online Gratuita (POST /api/assistant/chat)
+    if (req.method === 'POST' && pathname === '/api/assistant/chat') {
+      const body = await parseJsonBody(req);
+      return await handleAssistantChat(req, res, sendJson, body);
+    }
+
     // 1. Health Check
     if (req.method === 'GET' && pathname === '/api/health') {
       await queryMysql('SELECT 1 AS ok');
@@ -449,6 +535,12 @@ const server = http.createServer(async (req, res) => {
         database: 'MySQL',
         host: MYSQL_CONFIG.host,
         schema: MYSQL_CONFIG.database,
+        security: {
+          passwordHashing: 'scrypt',
+          auth: 'JWT-HMAC-SHA256 + RBAC',
+          cors: 'allowlist',
+          docs: '/api/docs',
+        },
       });
     }
 
@@ -531,7 +623,8 @@ const server = http.createServer(async (req, res) => {
     // 5. Cadastro de Usuário no MySQL com Validação Estrita de Unicidade de Dados Pessoais (POST /api/auth/register)
     if (req.method === 'POST' && pathname === '/api/auth/register') {
       const body = await parseJsonBody(req);
-      const passwordHash = hashPassword(body.password || '');
+      validateRegisterPayload(body);
+      const passwordHash = hashPasswordSecure(body.password || '');
       const cleanName = String(body.name || '').trim();
       const cleanEmail = String(body.email || '').trim().toLowerCase();
       const cleanCpf = String(body.cpf || '').trim();
@@ -696,8 +789,10 @@ const server = http.createServer(async (req, res) => {
         `[MySQL] Usuário único cadastrado e salvo em smartcard_bus/smartcard_db: ${savedUser.name} (${savedUser.cpf} | ${savedUser.email})`
       );
 
+      const token = generateSessionToken(savedUser.id, savedUser.email, savedUser.role);
       return sendJson(res, 201, {
         ok: true,
+        token,
         user: savedUser,
         state,
       });
@@ -706,8 +801,9 @@ const server = http.createServer(async (req, res) => {
     // 6. Login com CPF ou E-mail no MySQL (POST /api/auth/login)
     if (req.method === 'POST' && pathname === '/api/auth/login') {
       const body = await parseJsonBody(req);
+      validateLoginPayload(body);
       const identifier = String(body.identifier || '').trim();
-      const passwordHash = hashPassword(body.password || '');
+      const rawPassword = String(body.password || '');
 
       const isEmail = identifier.includes('@');
       const userCheckRows = isEmail
@@ -726,21 +822,39 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 403, {
           ok: false,
           inactive: true,
+          code: 'ACCOUNT_INACTIVE',
           error:
             'Esta conta está inativada. Realize o cadastro novamente para reativar seu acesso.',
         });
       }
 
-      const rows = userCheckRows.filter((r) => r.password_hash === passwordHash);
+      const matchedUser = userCheckRows.find((r) => verifyPassword(rawPassword, r.password_hash).valid);
 
-      if (!rows.length) {
-        return sendJson(res, 401, { ok: false, error: 'Credenciais inválidas' });
+      if (!matchedUser) {
+        return sendJson(res, 401, {
+          ok: false,
+          code: 'INVALID_CREDENTIALS',
+          error: 'Credenciais inválidas',
+        });
       }
 
-      await setActiveUserSession(rows[0].id, true);
-      const state = await fetchUserFullState(rows[0].id);
-      const token = generateSessionToken(rows[0].id, rows[0].email);
-      console.log(`[MySQL] Login realizado com sucesso: ${rows[0].email}`);
+      // Migração transparente de hashes legados SHA-256 para scrypt com salt único
+      if (verifyPassword(rawPassword, matchedUser.password_hash).needsRehash) {
+        const upgradedHash = hashPasswordSecure(rawPassword);
+        await queryMysql('UPDATE users SET password_hash = ? WHERE id = ?', [
+          upgradedHash,
+          matchedUser.id,
+        ]);
+      }
+
+      await setActiveUserSession(matchedUser.id, true);
+      const state = await fetchUserFullState(matchedUser.id);
+      const token = generateSessionToken(
+        matchedUser.id,
+        matchedUser.email,
+        matchedUser.role || 'commuter'
+      );
+      logger.info({ event: 'auth.login.success', userId: matchedUser.id, role: matchedUser.role });
       return sendJson(res, 200, { ok: true, token, state });
     }
 
@@ -789,56 +903,11 @@ const server = http.createServer(async (req, res) => {
       }
       await setActiveUserSession(rows[0].id, true);
       const state = await fetchUserFullState(rows[0].id);
-      const token = generateSessionToken(rows[0].id, rows[0].email);
+      const token = generateSessionToken(rows[0].id, rows[0].email, rows[0].role || 'commuter');
       return sendJson(res, 200, { ok: true, token, state });
     }
 
-    // 8. Modo Demonstração Persistido no MySQL (POST /api/auth/demo)
-    if (req.method === 'POST' && pathname === '/api/auth/demo') {
-      const body = await parseJsonBody(req);
-      const userId = await resolveOrCreateUserId(body.userId || 'usr_demo_smartcard', {
-        name: body.name || 'Passageiro Demo',
-        cpf: '123.456.789-00',
-        email: 'demo@smartcardbus.com.br',
-        phone: '(11)99999-0000',
-      });
-
-      const existingCards = await queryMysql(
-        'SELECT id FROM pass_cards WHERE user_id = ? LIMIT 1',
-        [userId]
-      );
-      if (!existingCards.length && body.card) {
-        const c = body.card;
-        const colors = Array.isArray(c.colors) ? c.colors : ['#003ec8', '#0d53fc'];
-        await queryMysql(
-          `INSERT INTO pass_cards
-             (id, user_id, type, title, tag, card_number, balance, rides_count, holder, is_blocked, color_start, color_end)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-           ON DUPLICATE KEY UPDATE updated_at = CURRENT_TIMESTAMP`,
-          [
-            c.id || `card-demo-${Date.now()}`,
-            userId,
-            c.type || 'comum',
-            c.title || 'Passe Comum',
-            c.tag || 'TARIFA PADRÃO',
-            c.number || '1234',
-            Number(c.balance ?? 42.5),
-            Number(c.ridesCount ?? 9),
-            c.holder || 'PASSAGEIRO DEMO',
-            colors[0],
-            colors[1],
-          ]
-        );
-      }
-
-      await queryMysql('UPDATE users SET has_completed_pass_selection = 1 WHERE id = ?', [userId]);
-      await setActiveUserSession(userId, true);
-      const state = await fetchUserFullState(userId);
-      console.log(`[MySQL] Sessão Demo persistida para usuário: ${userId}`);
-      return sendJson(res, 200, { ok: true, state });
-    }
-
-    // 9. Autenticação Social Google / Apple (POST /api/auth/social)
+    // 8. Autenticação Social Google / Apple (POST /api/auth/social)
     if (req.method === 'POST' && pathname === '/api/auth/social') {
       const body = await parseJsonBody(req);
       const provider = body.provider === 'apple' ? 'apple' : 'google';
@@ -860,7 +929,7 @@ const server = http.createServer(async (req, res) => {
         await queryMysql(
           `INSERT INTO users (id, name, cpf, email, phone, password_hash, has_completed_pass_selection, ${column})
            VALUES (?, ?, ?, ?, '(11)99999-9999', ?, 1, ?)`,
-          [userId, cleanName, generatedCpf, cleanEmail, hashPassword(userId), cleanEmail]
+          [userId, cleanName, generatedCpf, cleanEmail, hashPasswordSecure(crypto.randomBytes(16).toString('hex')), cleanEmail]
         );
         await queryMysql(
           `INSERT INTO pass_cards
@@ -877,14 +946,15 @@ const server = http.createServer(async (req, res) => {
       await syncUserMirrorTables(rows[0].id);
       await setActiveUserSession(rows[0].id, true);
       const state = await fetchUserFullState(rows[0].id);
-      const token = generateSessionToken(rows[0].id, rows[0].email);
-      console.log(`[MySQL] Conta ${provider} autenticada/vinculada: ${cleanEmail}`);
+      const token = generateSessionToken(rows[0].id, rows[0].email, rows[0].role || 'commuter');
+      logger.info({ event: 'auth.social.success', provider, userId: rows[0].id });
       return sendJson(res, 200, { ok: true, token, state });
     }
 
     // 10. Redefinição de Senha (POST /api/auth/reset-password)
     if (req.method === 'POST' && pathname === '/api/auth/reset-password') {
       const body = await parseJsonBody(req);
+      validateResetPasswordPayload(body);
       const rawIdentifier = String(body.identifier || '').trim().toLowerCase();
       const digitsIdentifier = rawIdentifier.replace(/\D/g, '');
       const rows = await queryMysql(
@@ -895,10 +965,10 @@ const server = http.createServer(async (req, res) => {
         [rawIdentifier, digitsIdentifier, digitsIdentifier]
       );
       if (!rows.length) {
-        return sendJson(res, 404, { ok: false, error: 'Conta não encontrada no MySQL' });
+        return sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: 'Conta não encontrada no MySQL' });
       }
       await queryMysql('UPDATE users SET password_hash = ? WHERE id = ?', [
-        hashPassword(body.newPassword || ''),
+        hashPasswordSecure(body.newPassword || ''),
         rows[0].id,
       ]);
       await syncUserMirrorTables(rows[0].id);
@@ -953,10 +1023,10 @@ const server = http.createServer(async (req, res) => {
       }
 
       const targetUser = userRows[0];
-      const providedHash = hashPassword(rawPassword);
-      if (targetUser.password_hash !== providedHash) {
+      if (!verifyPassword(rawPassword, targetUser.password_hash).valid) {
         return sendJson(res, 401, {
           ok: false,
+          code: 'INVALID_PASSWORD',
           error: 'Senha incorreta. Digite a senha correta da sua conta.',
         });
       }
@@ -1026,15 +1096,19 @@ const server = http.createServer(async (req, res) => {
     // 11. Estado Completo do Usuário (GET /api/users/:userId/state)
     const userStateMatch = /^\/api\/users\/([^/]+)\/state$/.exec(pathname);
     if (req.method === 'GET' && userStateMatch) {
-      const state = await fetchUserFullState(decodeURIComponent(userStateMatch[1]));
-      if (!state) return sendJson(res, 404, { ok: false, error: 'Usuário não encontrado' });
+      const requestedUserId = decodeURIComponent(userStateMatch[1]);
+      enforceSelfOrPrivileged(req, requestedUserId);
+      const state = await fetchUserFullState(requestedUserId);
+      if (!state) return sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: 'Usuário não encontrado' });
       return sendJson(res, 200, { ok: true, state });
     }
 
     // 12. Atualização de Perfil / Configurações (PATCH /api/users/:userId)
     const userPatchMatch = /^\/api\/users\/([^/]+)$/.exec(pathname);
     if (req.method === 'PATCH' && userPatchMatch) {
-      const resolvedUserId = await resolveOrCreateUserId(decodeURIComponent(userPatchMatch[1]));
+      const requestedUserId = decodeURIComponent(userPatchMatch[1]);
+      enforceSelfOrPrivileged(req, requestedUserId);
+      const resolvedUserId = await resolveOrCreateUserId(requestedUserId);
       const body = await parseJsonBody(req);
 
       const currentRows = await queryMysql('SELECT * FROM users WHERE id = ? LIMIT 1', [
@@ -1153,6 +1227,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && cardRechargeMatch) {
       const cardId = decodeURIComponent(cardRechargeMatch[1]);
       const body = await parseJsonBody(req);
+      validateRechargePayload(body);
       const resolvedUserId = await resolveOrCreateUserId(body.userId);
       const amount = Number(body.amount || 0);
       const payMethod = body.paymentMethod || body.method || 'Pix';
@@ -1232,6 +1307,7 @@ const server = http.createServer(async (req, res) => {
     // 16. Transferência de Saldo Transacional no MySQL (POST /api/cards/transfer)
     if (req.method === 'POST' && pathname === '/api/cards/transfer') {
       const body = await parseJsonBody(req);
+      validateTransferPayload(body);
       const resolvedUserId = await resolveOrCreateUserId(body.userId);
       const amount = Number(body.amount || 0);
       const paidViaMp = Boolean(body.paidViaMercadoPago);
@@ -1382,6 +1458,14 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { ok: true });
     }
 
+    // 18b. Remover Cartão Bancário (DELETE /api/payment-cards/:id)
+    const delPaymentCardMatch = /^\/api\/payment-cards\/([^/]+)$/.exec(pathname);
+    if (req.method === 'DELETE' && delPaymentCardMatch) {
+      const paymentCardId = decodeURIComponent(delPaymentCardMatch[1]);
+      await queryMysql('DELETE FROM payment_cards WHERE id = ?', [paymentCardId]);
+      return sendJson(res, 200, { ok: true, deletedId: paymentCardId });
+    }
+
     // 19. Configurar Recarga Automática (PUT /api/users/:userId/auto-recharge)
     const autoRechargeMatch = /^\/api\/users\/([^/]+)\/auto-recharge$/.exec(pathname);
     if (req.method === 'PUT' && autoRechargeMatch) {
@@ -1428,9 +1512,18 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { ok: true });
     }
 
+    // 20b. Remover Membro do Plano Família (DELETE /api/family-members/:id)
+    const delFamilyMatch = /^\/api\/family-members\/([^/]+)$/.exec(pathname);
+    if (req.method === 'DELETE' && delFamilyMatch) {
+      const memberId = decodeURIComponent(delFamilyMatch[1]);
+      await queryMysql('DELETE FROM family_members WHERE id = ?', [memberId]);
+      return sendJson(res, 200, { ok: true, deletedId: memberId });
+    }
+
     // 21. Solicitar Empréstimo / Reserva de Crédito (POST /api/credit-requests)
     if (req.method === 'POST' && pathname === '/api/credit-requests') {
       const body = await parseJsonBody(req);
+      validateCreditRequestPayload(body);
       const resolvedUserId = await resolveOrCreateUserId(body.userId);
       const status = body.status || 'pending';
       await queryMysql(
@@ -1703,32 +1796,60 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, received: true, paymentId });
     }
 
-    return sendJson(res, 404, { ok: false, error: 'Endpoint não encontrado' });
-  } catch (error) {
-    console.error('[MySQL Backend Error]:', error.message);
-    return sendJson(res, 500, {
+    return sendJson(res, 404, {
       ok: false,
-      error: error.message || 'Erro interno no servidor MySQL',
+      code: 'NOT_FOUND',
+      statusCode: 404,
+      error: 'Endpoint não encontrado',
+      requestId,
+      timestamp: new Date().toISOString(),
     });
+  } catch (error) {
+    const { statusCode, payload } = formatErrorResponse(error, requestId);
+    const extraHeaders = {};
+    if (error instanceof RateLimitError && error.retryAfterSeconds) {
+      extraHeaders['Retry-After'] = String(error.retryAfterSeconds);
+    }
+
+    logger.error({
+      requestId,
+      method: req.method,
+      path: pathname,
+      statusCode,
+      code: payload.code,
+      errMessage: error?.message,
+    });
+
+    return sendJson(res, statusCode, payload, extraHeaders);
   }
 });
 
 if (require.main === module) {
   getMysqlPool()
     .then(() => {
-      console.log(
-        '[SmartCard BUS Backend] Tabelas MySQL inicializadas e sincronizadas (smartcard_bus + smartcard_db)'
+      logger.info(
+        { database: MYSQL_CONFIG.database },
+        '[SmartCard BUS Backend] Tabelas MySQL inicializadas e sincronizadas'
       );
     })
     .catch((err) => {
-      console.error('[SmartCard BUS Backend] Erro ao inicializar pool MySQL:', err.message);
+      logger.error({ err: err.message }, '[SmartCard BUS Backend] Erro ao inicializar pool MySQL');
     });
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(
-      `[SmartCard BUS Backend] API MySQL rodando em http://localhost:${PORT}/api (Banco: ${MYSQL_CONFIG.database})`
+    logger.info(
+      { port: PORT, database: MYSQL_CONFIG.database, docsUrl: `http://localhost:${PORT}/api/docs` },
+      `[SmartCard BUS Backend] API MySQL rodando em http://localhost:${PORT}/api`
     );
   });
 }
 
-module.exports = { server, hashPassword, generateSessionToken, verifySessionToken };
+module.exports = {
+  server,
+  hashPassword,
+  hashPasswordSecure,
+  verifyPassword,
+  generateSessionToken,
+  verifySessionToken,
+  rateLimiter,
+};

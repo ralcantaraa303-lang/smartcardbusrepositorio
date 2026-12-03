@@ -42,6 +42,30 @@ function getCandidateBaseUrls(): string[] {
   return Array.from(candidates);
 }
 
+let activeBearerToken: string | null = null;
+
+export function setApiAuthToken(token: string | null): void {
+  activeBearerToken = token ? token.trim() : null;
+}
+
+export function getApiAuthToken(): string | null {
+  return activeBearerToken;
+}
+
+function buildApiHeaders(extraHeaders?: HeadersInit): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Security-Protocol': 'Anti-Gravidade-v1',
+  };
+  if (activeBearerToken) {
+    headers.Authorization = `Bearer ${activeBearerToken}`;
+  }
+  if (extraHeaders && typeof extraHeaders === 'object' && !Array.isArray(extraHeaders)) {
+    Object.assign(headers, extraHeaders as Record<string, string>);
+  }
+  return headers;
+}
+
 async function apiRequest<T>(
   endpoint: string,
   options: RequestInit = {}
@@ -53,11 +77,7 @@ async function apiRequest<T>(
     try {
       const response = await fetch(`${baseUrl}${endpoint}`, {
         ...options,
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Security-Protocol': 'Anti-Gravidade-v1',
-          ...(options.headers || {}),
-        },
+        headers: buildApiHeaders(options.headers),
       });
 
       if (!response.ok) {
@@ -96,18 +116,8 @@ export const mysqlApiService = {
 
   async logoutSession(): Promise<boolean> {
     const res = await apiRequest<{ ok: boolean }>('/auth/logout', { method: 'POST' });
+    setApiAuthToken(null);
     return Boolean(res?.ok);
-  },
-
-  async enterDemoMode(payload: {
-    userId?: string;
-    name?: string;
-    card: PassCard;
-  }): Promise<{ ok: boolean; state?: MysqlUserFullState } | null> {
-    return apiRequest('/auth/demo', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
   },
 
   /**
@@ -174,6 +184,7 @@ export const mysqlApiService = {
         });
         const data = await response.json().catch(() => ({}));
         if (response.ok && data?.ok) {
+          if (data.token) setApiAuthToken(data.token);
           return data;
         }
         if (response.status === 409 || response.status === 400) {
@@ -210,6 +221,7 @@ export const mysqlApiService = {
         });
         const data = await response.json().catch(() => ({}));
         if (response.ok && data?.ok) {
+          if (data.token) setApiAuthToken(data.token);
           return data;
         }
         if (response.status === 403 && data?.inactive) {
@@ -232,148 +244,6 @@ export const mysqlApiService = {
       }
     }
     return null;
-  },
-
-  async getBrevoEmailStatus(): Promise<{
-    ok: boolean;
-    configured: boolean;
-    senderEmail?: string | null;
-  } | null> {
-    return apiRequest('/email/status', { method: 'GET' });
-  },
-
-  async saveBrevoEmailConfig(payload: {
-    brevoApiKey: string;
-    senderEmail?: string;
-  }): Promise<boolean> {
-    const res = await apiRequest<{ ok: boolean }>('/email/config', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    return Boolean(res?.ok);
-  },
-
-  async sendOtpCode(payload: {
-    email?: string;
-    identifier?: string;
-    phone?: string;
-    channel?: 'email' | 'sms' | 'whatsapp';
-    mode?: 'login' | 'verify' | 'reset_password';
-    brevoApiKey?: string;
-    senderEmail?: string;
-    forceNew?: boolean;
-  }): Promise<{
-    ok: boolean;
-    email?: string;
-    channel?: string;
-    providerStatus?: string;
-    senderEmail?: string | null;
-    needsBrevoKey?: boolean;
-    inactive?: boolean;
-    error?: string;
-  }> {
-    if (typeof fetch !== 'undefined') {
-      const baseUrls = getCandidateBaseUrls();
-      for (const baseUrl of baseUrls) {
-        try {
-          const response = await fetch(`${baseUrl}/auth/send-otp`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Security-Protocol': 'Anti-Gravidade-v1',
-            },
-            body: JSON.stringify(payload),
-          });
-          const data = await response.json().catch(() => ({}));
-          if (response.ok && data?.ok) {
-            return data;
-          }
-          if (response.ok && (data?.needsBrevoKey || data?.ok === false)) {
-            return {
-              ok: false,
-              needsBrevoKey: Boolean(data.needsBrevoKey),
-              error: data.error,
-            };
-          }
-          if (response.status === 403 && data?.inactive) {
-            return {
-              ok: false,
-              inactive: true,
-              error:
-                data?.error ||
-                'Esta conta está inativada. Realize o cadastro novamente para reativar seu acesso.',
-            };
-          }
-          if (response.status === 400 || response.status === 404) {
-            return {
-              ok: false,
-              error: data?.error || 'Não foi possível enviar o código para este e-mail.',
-            };
-          }
-        } catch {
-          // Tenta próximo host
-        }
-      }
-    }
-
-    return {
-      ok: false,
-      error: 'Não foi possível conectar ao servidor para enviar o e-mail via Brevo.',
-    };
-  },
-
-  async verifyOtpCode(payload: {
-    email?: string;
-    identifier?: string;
-    phone?: string;
-    code: string;
-    mode?: 'login' | 'verify' | 'reset_password';
-  }): Promise<{
-    ok: boolean;
-    verified?: boolean;
-    state?: MysqlUserFullState;
-    inactive?: boolean;
-    error?: string;
-  }> {
-    if (typeof fetch !== 'undefined') {
-      const baseUrls = getCandidateBaseUrls();
-      for (const baseUrl of baseUrls) {
-        try {
-          const response = await fetch(`${baseUrl}/auth/verify-otp`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Security-Protocol': 'Anti-Gravidade-v1',
-            },
-            body: JSON.stringify(payload),
-          });
-          const data = await response.json().catch(() => ({}));
-          if (response.ok && data?.ok) {
-            return data;
-          }
-          if (response.status === 403 && data?.inactive) {
-            return {
-              ok: false,
-              inactive: true,
-              error:
-                data?.error ||
-                'Esta conta está inativada. Realize o cadastro novamente para reativar seu acesso.',
-            };
-          }
-          if (response.status === 400 || response.status === 401 || response.status === 404) {
-            return {
-              ok: false,
-              error:
-                data?.error ||
-                'Código incorreto ou expirado. Confira os 6 dígitos enviados para o seu e-mail.',
-            };
-          }
-        } catch {
-          // Tenta próximo host
-        }
-      }
-    }
-    return { ok: false, error: 'Não foi possível validar o código no servidor.' };
   },
 
   async loginWithPhone(
@@ -564,6 +434,14 @@ export const mysqlApiService = {
     return Boolean(res?.ok);
   },
 
+  async deletePaymentCard(id: string): Promise<boolean> {
+    const res = await apiRequest<{ ok: boolean }>(
+      `/payment-cards/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    );
+    return Boolean(res?.ok);
+  },
+
   async updateAutoRecharge(
     userId: string,
     config: AutoRechargeConfig
@@ -586,6 +464,14 @@ export const mysqlApiService = {
       method: 'POST',
       body: JSON.stringify({ ...member, userId }),
     });
+    return Boolean(res?.ok);
+  },
+
+  async deleteFamilyMember(id: string): Promise<boolean> {
+    const res = await apiRequest<{ ok: boolean }>(
+      `/family-members/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    );
     return Boolean(res?.ok);
   },
 
